@@ -11,7 +11,7 @@ PreToolUse (Agent 호출 직전 모델 적정성 경고) + UserPromptSubmit (LLM
 Usage:
   python3 hook_check.py pretooluse       # Claude Code가 stdin으로 payload 전달
   python3 hook_check.py userprompt
-  python3 hook_check.py --self-test      # 샘플 payload로 자체 테스트
+  python3 hook_check.py self-test        # 샘플 payload로 자체 테스트
 
 settings.json 예제:
 {
@@ -63,6 +63,8 @@ def check_pretooluse(payload: dict) -> list[str]:
         return warnings  # Task 아니면 통과
 
     tool_input = payload.get("tool_input", {})
+    if not isinstance(tool_input, dict):
+        tool_input = {}
     desc = str(tool_input.get("description", "")) + " " + str(tool_input.get("prompt", ""))
     subagent_type = tool_input.get("subagent_type", "")
 
@@ -121,22 +123,24 @@ def check_pretooluse(payload: dict) -> list[str]:
 
 # ─── 룰 2: UserPromptSubmit — 사용자 입력 LLM-overuse 키워드 탐지 ───────────
 
+# 주의: 한국어 키워드는 \b(word boundary) 미사용 — 한글은 \w 라 조사가 붙으면
+# 경계가 사라져 매칭 실패. 영문 키워드(opus·regex·BibTeX·grep)만 \b 유지.
 OVERUSE_KEYWORDS_PATTERNS = [
-    (r"\b모두\s*opus\b|\b전부\s*opus\b|\b전체\s*opus\b",
+    (r"모두\s*opus|전부\s*opus|전체\s*opus",
      "모든 agent을 opus로 — anti-pattern [C1.1, 사용자 99.0% 안 됨]"),
-    (r"\b5\s*인\s*팀\b|\b10\s*인\s*팀\b|\b15\s*인\s*팀\b",
+    (r"5\s*인\s*팀|10\s*인\s*팀|15\s*인\s*팀",
      "5+ 인 팀 — 7×~15× cost multiplier [C3.1]. 진입 전 단일 세션 가능성 자문"),
-    (r"\b에이전트\s*팀\b.*\b추가\b|\b신규\s*하네스\b",
+    (r"에이전트\s*팀.*추가|신규\s*하네스",
      "신규 하네스 — 기존 하네스로 충분한가? spawn 20K~85K 회수 가능한가? [C6.1]"),
-    (r"\b모두\s*병렬\b|\b전체\s*병렬\b|\b무제한\s*병렬\b",
+    (r"모두\s*병렬|전체\s*병렬|무제한\s*병렬",
      "병렬 무제한 — fanout cap (3~5) 권고 [C3.2]"),
-    (r"\b1시간\b.*\b세션\b|\b장시간\s*세션\b",
+    (r"1시간.*세션|장시간\s*세션",
      "Kitchen-sink session 위험 [C4.4]. /clear, /compact 60% 전"),
-    (r"\bopus\b.*\b(grep|탐색|파일\s*카운트|boilerplate)\b",
+    (r"\bopus\b.*(grep|탐색|파일\s*카운트|boilerplate)",
      "Opus + 탐색/카운트 — Haiku 가능 [task #2·22]"),
     (r"\bregex\b.*\bopus\b|\bopus\b.*\bregex\b",
      "Opus + regex — Python 분기 우선 [C2.1 HD-003, S-C09]"),
-    (r"\bBibTeX\b.*\bopus\b|\b인용\s*정규화\b.*\bopus\b",
+    (r"\bBibTeX\b.*\bopus\b|인용\s*정규화.*\bopus\b",
      "Opus + BibTeX/인용 정규화 — pybtex 우선 [C2.2]"),
 ]
 
@@ -152,26 +156,28 @@ def check_userprompt(payload: dict) -> list[str]:
     if not prompt:
         return warnings
 
-    for pattern, msg in OVERUSE_KEYWORDS_PATTERNS:
-        if re.search(pattern, prompt, re.IGNORECASE):
-            warnings.append(f"[tokensave OVERUSE] {msg}")
-
-    # 결정적 작업 keyword 탐지
-    if HAS_MODEL_SELECTOR:
-        for pattern, reason, matrix_ref in DETERMINISTIC_KEYWORDS:
-            if re.search(pattern, prompt, re.IGNORECASE):
-                warnings.append(
-                    f"[tokensave OVERUSE] '{reason}' — Python 분기 권고 "
-                    f"(matrix {matrix_ref})"
-                )
-                break
-
-    # 컨텍스트 비대 신호
+    # 컨텍스트 비대 신호 — 정규식 적용 전에 먼저 검사 (M5: 대형 입력 ReDoS/폭주 방지).
     if len(prompt) > 30000:
         warnings.append(
             f"[tokensave OVERUSE] 사용자 입력 {len(prompt):,}자 — "
             "컨텍스트 폭주 위험. 파일 분리 + Read tool 사용 권고 [C4.4]"
         )
+    # 정규식은 truncate 된 텍스트에만 적용해 ReDoS 표면을 제한한다.
+    scan_text = prompt[:50_000]
+
+    for pattern, msg in OVERUSE_KEYWORDS_PATTERNS:
+        if re.search(pattern, scan_text, re.IGNORECASE):
+            warnings.append(f"[tokensave OVERUSE] {msg}")
+
+    # 결정적 작업 keyword 탐지
+    if HAS_MODEL_SELECTOR:
+        for pattern, reason, matrix_ref in DETERMINISTIC_KEYWORDS:
+            if re.search(pattern, scan_text, re.IGNORECASE):
+                warnings.append(
+                    f"[tokensave OVERUSE] '{reason}' — Python 분기 권고 "
+                    f"(matrix {matrix_ref})"
+                )
+                break
 
     return warnings
 
@@ -216,10 +222,14 @@ def main() -> int:
     if args.mode == "self-test":
         return self_test()
 
-    # stdin에서 JSON payload 읽기
+    # stdin에서 JSON payload 읽기 (H1: 크기 cap + dict 타입 검증)
+    MAX_STDIN_CHARS = 1_000_000  # 1MB — runaway/대형 입력 차단
+    raw = ""
     try:
-        raw = sys.stdin.read()
-        payload = json.loads(raw) if raw.strip() else {}
+        raw = sys.stdin.read(MAX_STDIN_CHARS)
+        parsed = json.loads(raw) if raw.strip() else {}
+        # JSON 이 dict 가 아니면(배열·문자열 등) plain 텍스트로 격리 → .get() 크래시 방지.
+        payload = parsed if isinstance(parsed, dict) else {"prompt": raw}
     except json.JSONDecodeError:
         # 비-JSON이면 plain 텍스트로 취급
         payload = {"prompt": raw}

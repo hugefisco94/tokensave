@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field, asdict
@@ -72,36 +73,79 @@ TAXONOMY_FALLBACK = {
 
 
 def load_taxonomy() -> dict:
-    """taxonomy.json 시도 로드. 실패 시 fallback."""
+    """taxonomy.json 로드 시도. 실패 시 빈 dict (→ TAXONOMY_FALLBACK 사용).
+
+    taxonomy.json은 sources/severity의 SSOT. references/ 가 정본 위치이며,
+    스킬로 설치된 경우(~/.claude/skills/tokensave/)와 legacy _workspace/ 도 후보.
+    """
     candidates = [
+        Path(__file__).parent.parent / "references" / "taxonomy.json",
+        Path(__file__).parent / "references" / "taxonomy.json",
         Path(__file__).parent.parent / "_workspace" / "03_patterns" / "taxonomy.json",
-        Path(__file__).parent.parent / "03_patterns" / "taxonomy.json",
-        Path.home() / "tokensave" / "_workspace" / "03_patterns" / "taxonomy.json",
+        Path.home() / ".claude" / "skills" / "tokensave" / "references" / "taxonomy.json",
     ]
     for c in candidates:
         if c.is_file():
             try:
-                return json.loads(c.read_text())
+                return json.loads(c.read_text(encoding="utf-8"))
             except Exception:
                 pass
     return {}  # fallback to TAXONOMY_FALLBACK
 
 
+# R(룰 ID) → taxonomy.json category(C-id) 매핑. taxonomy.json이 sources/severity SSOT.
+RULE_TO_CATEGORY = {
+    "R1": "C1.1", "R2": "C2.1", "R3": "C3.1", "R4": "C4.1",
+    "R5": "C5.1", "R6": "C7.1", "R7": "C8.1", "R8": "C9.1", "R9": "C4.5",
+}
+
+
+def build_taxonomy_meta(taxonomy_json: dict) -> dict:
+    """taxonomy.json에서 룰별 메타(sources/severity/title)를 추출해 fallback 위에 덮어쓴다.
+
+    taxonomy.json 로드 성공 시 sources_external/severity/title을 우선 사용(SSOT).
+    매칭 실패한 룰은 인라인 TAXONOMY_FALLBACK 유지. 파일이 없으면 전부 fallback.
+    """
+    meta = {rid: dict(m) for rid, m in TAXONOMY_FALLBACK.items()}
+    if not taxonomy_json:
+        return meta
+    pattern_by_id: dict[str, dict] = {}
+    for cat in taxonomy_json.get("categories", []):
+        for pat in cat.get("patterns", []):
+            pid = pat.get("id")
+            if pid:
+                pattern_by_id[pid] = pat
+    for rid, cid in RULE_TO_CATEGORY.items():
+        pat = pattern_by_id.get(cid)
+        if not pat:
+            continue
+        if pat.get("sources_external"):
+            meta[rid]["sources"] = pat["sources_external"]
+        if pat.get("severity"):
+            meta[rid]["severity"] = pat["severity"]
+        if pat.get("title"):
+            meta[rid]["title"] = pat["title"]
+    return meta
+
+
 # ─── 키워드 상수 ──────────────────────────────────────────────────────────────
 
+# 주의: 한국어(한글)에는 \b(word boundary)가 신뢰성 있게 동작하지 않는다.
+# 한글은 \w 로 취급되어 조사("매핑을", "해시값")가 붙으면 단어 경계가 사라져 매칭 실패.
+# 영문 키워드만 \b 사용, 한국어 키워드는 단순/문맥 매칭. (model_selector.py 와 동일 규칙)
 DETERMINISTIC_KEYWORDS = [
     r"\bverbatim\b",
-    r"\b1:1\s*매핑\b",
+    r"1:1\s*매핑",
     r"\b1:1\s+mapping\b",
     r"\bBibTeX\b",
     r"\bformat\s+normalization\b",
     r"\bcross-?reference\b",
     r"\bdead[ -]?link\b",
     r"\bregex\s+transformation\b",
-    r"\b결정적\b.*\b변환\b",
-    r"\bJSON\s*정규화\b",
+    r"결정적.*변환",
+    r"JSON\s*정규화",
     r"\bsha256\b",
-    r"\b해시\b",
+    r"해시\s*(계산|생성|값)",
 ]
 
 CODE_SPLIT_KEYWORDS = [
@@ -275,6 +319,27 @@ def scan_harnesses(claude_md_text: str) -> list[HarnessSummary]:
     return summaries
 
 
+def analyze_skill_md(name: str, sm: Path) -> dict:
+    """단일 SKILL.md 의 actionable-content 메트릭 추출 (size·phase·tree·example)."""
+    text = sm.read_text(errors="replace")
+    # Phase 정의 패턴 — Phase/MODE/단계/Step 어느 형태든 actionable phase로 간주
+    phases = grep_count(
+        text,
+        r"^#+\s*(Phase|MODE|단계|모드|Step|스텝)\s+\d",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    decision_trees = grep_count(text, r"결정\s*트리|decision\s*tree", re.IGNORECASE)
+    examples = grep_count(text, r"```|예시|example", re.IGNORECASE)
+    return {
+        "name": name,
+        "size": len(text),
+        "phase_count": phases,
+        "decision_tree_count": decision_trees,
+        "example_count": examples,
+        "path": str(sm),
+    }
+
+
 def scan_skills(skills_dir: Path) -> list[dict]:
     skills = []
     if not skills_dir.is_dir():
@@ -283,23 +348,7 @@ def scan_skills(skills_dir: Path) -> list[dict]:
         sm = sub / "SKILL.md"
         if not sm.is_file():
             continue
-        text = sm.read_text(errors="replace")
-        # Phase 정의 패턴 — Phase/MODE/단계/Step 어느 형태든 actionable phase로 간주
-        phases = grep_count(
-            text,
-            r"^#+\s*(Phase|MODE|단계|모드|Step|스텝)\s+\d",
-            re.MULTILINE | re.IGNORECASE,
-        )
-        decision_trees = grep_count(text, r"결정\s*트리|decision\s*tree", re.IGNORECASE)
-        examples = grep_count(text, r"```|예시|example", re.IGNORECASE)
-        skills.append({
-            "name": sub.name,
-            "size": len(text),
-            "phase_count": phases,
-            "decision_tree_count": decision_trees,
-            "example_count": examples,
-            "path": str(sm),
-        })
+        skills.append(analyze_skill_md(sub.name, sm))
     return skills
 
 
@@ -338,16 +387,15 @@ def discover_paths(root: Optional[Path]) -> dict:
     # Example: export TOKENSAVE_HARNESS_PREFIX_MAP='{"my-harness":["mh-"]}'
     # A full example mapping from a real 27-harness catalog is in
     #   examples/personal_baseline.md §harness-mapping
-    import os as _os, json as _json
     _DEFAULT_PREFIX_MAP: dict[str, list[str]] = {
         # Generic examples — replace with your own harness names and prefixes.
         "my-harness": ["mh-"],
         "another-harness": ["ah-"],
     }
     try:
-        _env_map = _os.environ.get("TOKENSAVE_HARNESS_PREFIX_MAP", "")
+        _env_map = os.environ.get("TOKENSAVE_HARNESS_PREFIX_MAP", "")
         HARNESS_PREFIX_MAP: dict[str, list[str]] = (
-            _json.loads(_env_map) if _env_map.strip() else _DEFAULT_PREFIX_MAP
+            json.loads(_env_map) if _env_map.strip() else _DEFAULT_PREFIX_MAP
         )
     except Exception:
         HARNESS_PREFIX_MAP = _DEFAULT_PREFIX_MAP
@@ -471,12 +519,15 @@ def rule_R2_hd003(agents: list[AgentSummary], taxonomy: dict, root: Path) -> Fin
                    sources=meta["sources"])
 
 
-def _check_role_tier_mix(harness: HarnessSummary, agents: list[AgentSummary]) -> tuple[bool, str]:
-    """R3a: 5+ team 의 agent 모두 동일 model 선언 → FAIL. 일부 분기 → 일부 충족 (True with note).
+def _check_role_tier_mix(harness: HarnessSummary,
+                          agents: list[AgentSummary]) -> tuple[Optional[bool], str]:
+    """R3a: 5+ team 의 role-tier(모델) 분기 여부.
 
-    Returns (sufficient, note).
-    'sufficient' = True if role-tier mix exists (>=2 distinct models among matched agents)
-    'note' = human-readable evidence
+    Returns (state, note):
+      True  = role-tier mix 있음 (matched agent 중 distinct model >= 2)
+      False = 단일 model 고정 (no mix) — missing
+      None  = 검증 불가 (agent 정의 미발견·모델 미주석) — UNKNOWN, met 산정 제외 (H3)
+    이전엔 UNKNOWN 을 True 로 반환해 mix 부재가 PASS 로 왜곡됐다.
     """
     matched: list[AgentSummary] = []
     name_set = {n.strip().strip("`") for n in harness.agent_names}
@@ -485,15 +536,14 @@ def _check_role_tier_mix(harness: HarnessSummary, agents: list[AgentSummary]) ->
         if stem in name_set or a.name.replace(".md", "") in name_set:
             matched.append(a)
     if not matched:
-        # Cannot verify — treat as inconclusive but not a fail signal on its own
-        return (True, "agent definitions not co-located (cannot verify)")
+        return (None, "agent definitions not co-located (cannot verify)")
     models = {a.model for a in matched if a.model not in ("none", "general-purpose")}
     if len(models) >= 2:
         return (True, f"role-tier mix detected: {sorted(models)}")
     if len(models) == 1:
         only = next(iter(models))
         return (False, f"all {len(matched)} matched agents use `model: {only}` — no role-tier mix")
-    return (True, "agent models unannotated (cannot verify)")
+    return (None, "agent models unannotated (cannot verify)")
 
 
 def _check_cache_control(harness: HarnessSummary, claude_md_text: str,
@@ -510,8 +560,9 @@ def _check_cache_control(harness: HarnessSummary, claude_md_text: str,
 
 def _check_parallel_serial_declaration(harness: HarnessSummary) -> tuple[bool, str]:
     """R3c: 5+ team인데 병렬·직렬·background·cascade·sequential 등 의도적 선언 키워드 0 → WARN."""
+    # 한국어 키워드는 \b 미사용 (한글 합성어/조사에서 경계 미작동). 영문만 \b.
     keywords = [
-        r"\b병렬\b", r"\b직렬\b", r"\b순차\b",
+        r"병렬", r"직렬", r"순차",
         r"\bparallel\b", r"\bsequential\b", r"\bbackground\b",
         r"\bcascade\b", r"\bfan[- ]?out\b", r"\bfan[- ]?in\b",
         r"\bwave\b", r"\bpipeline\b",
@@ -528,11 +579,12 @@ def _check_parallel_serial_declaration(harness: HarnessSummary) -> tuple[bool, s
 
 def _check_wall_clock_cap(harness: HarnessSummary) -> tuple[bool, str]:
     """R3d: 5+ team에 wall-clock budget·timeout·per-call cap 키워드 0 → WARN."""
+    # 한국어 키워드는 \b 미사용 (조사가 붙으면 경계 소실). 영문만 \b.
     keywords = [
         r"wall[- ]?clock", r"\btimeout\b", r"\bbudget\b",
         r"per[- ]?call.*cap", r"output.*cap",
-        r"분량\s*한도", r"\b한도\b", r"\bcap:\s*\d",
-        r"\b루프\s*최대\b", r"재시도\s*max", r"iter.*?cap",
+        r"분량\s*한도", r"한도", r"\bcap:\s*\d",
+        r"루프\s*최대", r"재시도\s*max", r"iter.*?cap",
         r"≤\s*\d+\s*(회|min|분|시간)",
     ]
     hits = []
@@ -570,13 +622,16 @@ def _audit_harness_composition(h: HarnessSummary, agents: list[AgentSummary],
         "R3d_wall_clock_cap": _check_wall_clock_cap(h),
         "R3e_file_handoff": _check_file_based_handoff(h),
     }
-    met = sum(1 for v in results.values() if v[0])
-    missing = [k for k, v in results.items() if not v[0]]
+    # 3상태 집계 (H3): True=met, False=missing, None=unknown(검증 불가, met 산정 제외).
+    met = sum(1 for v in results.values() if v[0] is True)
+    missing = [k for k, v in results.items() if v[0] is False]
+    unknown = [k for k, v in results.items() if v[0] is None]
     return {
         "harness": h.name,
         "agent_count": h.agent_count,
         "met": met,
         "missing": missing,
+        "unknown": unknown,
         "details": results,
     }
 
@@ -633,10 +688,13 @@ def rule_R3_team_size(harnesses: list[HarnessSummary], taxonomy: dict, root: Pat
     worst_sorted = sorted(audits, key=lambda x: (x["met"], -x["agent_count"]))[:5]
     evidence = []
     for a in worst_sorted:
-        missing_short = [m.split("_", 1)[0].replace("R3", "R3") for m in a["missing"]]
+        missing_short = [m.split("_", 1)[0] for m in a["missing"]]
+        unknown_short = [m.split("_", 1)[0] for m in a.get("unknown", [])]
+        note = f"missing: {','.join(missing_short) or '—'}"
+        if unknown_short:
+            note += f"; unknown(검증불가): {','.join(unknown_short)}"
         evidence.append(
-            f"`{a['harness']}` — {a['agent_count']} agents, {a['met']}/5 met, "
-            f"missing: {','.join(missing_short) or '—'}"
+            f"`{a['harness']}` — {a['agent_count']} agents, {a['met']}/5 met, {note}"
         )
 
     if decision == "PASS":
@@ -733,13 +791,22 @@ def rule_R5_caching(claude_md_text: str, skills: list[dict],
                     taxonomy: dict, root: Path) -> Finding:
     meta = taxonomy.get("R5", TAXONOMY_FALLBACK["R5"])
     cache_pat = r"cache_control|캐싱|prompt\s*cach"
-    claude_hits = grep_count(claude_md_text, cache_pat) if claude_md_text else 0
+    # 부정 문맥(L2) — "캐싱 없음/미사용/미지원/0회" 는 긍정 hit 로 세지 않는다.
+    negative_pat = (r"(캐싱|cache[_ ]?control|caching|prompt\s*cach)\s*"
+                    r"(없|미사용|미지원|안\s*함|불가|0\s*회|미적용|부재)")
+
+    def positive_hits(text: str) -> int:
+        if not text:
+            return 0
+        return max(grep_count(text, cache_pat) - grep_count(text, negative_pat), 0)
+
+    claude_hits = positive_hits(claude_md_text)
     skill_hits = 0
     skill_with_cache = []
     for s in skills:
         try:
             t = Path(s["path"]).read_text(errors="replace")
-            n = grep_count(t, cache_pat)
+            n = positive_hits(t)
         except Exception:
             n = 0
         skill_hits += n
@@ -916,13 +983,8 @@ ALL_RULES = ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8", "R9"]
 
 def run_audit(root: Optional[Path], rules: list[str]) -> AuditReport:
     paths = discover_paths(root)
-    taxonomy_json = load_taxonomy()
-    if taxonomy_json:
-        # taxonomy.json에서 룰 메타 추출 시도 (없으면 fallback)
-        # 현재는 fallback 사용 (taxonomy.json은 category 구조이므로 매핑 어렵 — fallback 우선)
-        taxonomy = TAXONOMY_FALLBACK
-    else:
-        taxonomy = TAXONOMY_FALLBACK
+    # taxonomy.json이 sources/severity SSOT — 로드 성공 시 룰 메타 보강, 실패 시 인라인 fallback.
+    taxonomy = build_taxonomy_meta(load_taxonomy())
 
     agents = scan_agents(paths["agent_paths"])
     claude_text = ""
@@ -939,8 +1001,10 @@ def run_audit(root: Optional[Path], rules: list[str]) -> AuditReport:
     skills_dir = paths.get("skills_dir")
     if skills_dir:
         skills = scan_skills(skills_dir)
-    elif skill_path:
-        skills = scan_skills(skill_path.parent.parent)
+    elif skill_path and skill_path.is_file():
+        # 단일 하네스 모드: 해당 SKILL.md 하나만 평가.
+        # (이전: skill_path.parent.parent 스캔 → repo 전체를 잘못 감사하는 버그)
+        skills = [analyze_skill_md(skill_path.parent.name, skill_path)]
     else:
         skills = []
 
@@ -1044,18 +1108,9 @@ def render_md(report: AuditReport, show_top: int = 10) -> str:
     lines.append("")
     lines.append("| 판정 | 룰 수 |")
     lines.append("|------|---:|")
-    for k in ("FAIL", "WARN", "PASS", "N/A"):
-        v = s.get(f"{k.lower().replace('/', '')}_count", 0)
-        # 키 보정
-        if k == "FAIL":
-            v = s["fail_count"]
-        elif k == "WARN":
-            v = s["warn_count"]
-        elif k == "PASS":
-            v = s["pass_count"]
-        elif k == "N/A":
-            v = s["na_count"]
-        lines.append(f"| {k} | {v} |")
+    for label, key in (("FAIL", "fail_count"), ("WARN", "warn_count"),
+                       ("PASS", "pass_count"), ("N/A", "na_count")):
+        lines.append(f"| {label} | {s[key]} |")
     lines.append("")
 
     lines.append("## Findings")

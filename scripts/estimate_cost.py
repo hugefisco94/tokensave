@@ -158,6 +158,12 @@ def estimate_cost(
     """
     if model not in PRICING:
         raise ValueError(f"Unknown model: {model}. Choices: {list(PRICING)}")
+    # 입력 범위 검증 (H4) — 음수 토큰·범위 밖 cache_hit_ratio 는 음수 비용/왜곡 절감률을 낳는다.
+    if input_tokens < 0 or output_tokens < 0:
+        raise ValueError(
+            f"tokens must be >= 0 (got input={input_tokens}, output={output_tokens})")
+    if not 0.0 <= cache_hit_ratio <= 1.0:
+        raise ValueError(f"cache_hit_ratio must be in [0.0, 1.0] (got {cache_hit_ratio})")
     p = PRICING[model]
 
     # python 경로는 비용 0
@@ -414,6 +420,14 @@ def main() -> int:
                     help="사전 정의 시나리오 목록 출력")
     ap.add_argument("--json", action="store_true", help="JSON 출력")
     args = ap.parse_args()
+
+    # 입력 범위 조기 검증 (H4) — 음수/범위 밖 입력을 CLI 레벨에서 차단.
+    if args.input_tokens < 0 or args.output_tokens < 0:
+        print("error: --input-tokens / --output-tokens must be >= 0", file=sys.stderr)
+        return 2
+    if not 0.0 <= args.cache_hit_ratio <= 1.0:
+        print("error: --cache-hit-ratio must be in [0.0, 1.0]", file=sys.stderr)
+        return 2
 
     # 시나리오 목록 모드
     if args.list_scenarios:

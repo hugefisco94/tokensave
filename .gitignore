@@ -14,3 +14,9 @@ __pycache__/
 # IDE
 .vscode/
 .idea/
+
+# OMC / claude-mem session artifacts (not part of tokensave)
+.omc/
+scripts/CLAUDE.md
+CLAUDE.md.bak
+.serena/

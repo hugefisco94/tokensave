@@ -235,6 +235,16 @@ def recommend(task: str, tokens: Optional[int] = None, quality: str = "medium") 
         rationale = "기본값 — 자연어 정형 출력·표준 코딩은 Sonnet (Anthropic 공식 권고 [A001])"
         matrix_row = "기본값"
 
+    # 복합 작업 감지 (H2) — 결정적 부분 + reasoning 부분이 한 문장에 섞이면
+    # Python 조기 종료가 뒤따르는 reasoning 단계를 놓친다.
+    # 예: "PDF 표 추출 후 아키텍처 결정" → 2-phase 분리를 권고.
+    if model == "python":
+        opus_after = first_match(task, OPUS_KEYWORDS)
+        if opus_after and re.search(r"이후|그\s*다음|다음에|뒤에|\s후\s|\bthen\b|그리고",
+                                    task, re.IGNORECASE):
+            rationale += (f" ⚠ 복합 작업 감지 — 결정적 부분만 Python으로 처리하고, 이어지는 "
+                          f"'{opus_after[1]}'은 별도 단계(2-phase)로 분리 권고.")
+
     # 출처
     if final_model == "python":
         sources = ["S-C07", "S-C08", "S-C09"]

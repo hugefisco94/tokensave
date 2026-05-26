@@ -95,6 +95,8 @@ python3 scripts/estimate_cost.py --compare --input-tokens 30000 --output-tokens 
 
 표준 라이브러리만. `pip install` 필요 없음. Python 3.10+.
 
+> **Windows:** `py scripts\...` 또는 `python scripts\...` 사용 (py 런처). `python3` 대신.
+
 ### Claude Code 스킬로 배포 (자동 발동)
 
 모든 새 Claude Code 세션에서 자동 활성화하려면 — "내 하네스 감사해줘" 또는 "이 작업 모델 뭐가 적절해" 입력 시 자동 발동 — self-contained 스킬로 설치:
@@ -102,6 +104,12 @@ python3 scripts/estimate_cost.py --compare --input-tokens 30000 --output-tokens 
 ```bash
 mkdir -p ~/.claude/skills/tokensave
 cp -r SKILL.md scripts references ~/.claude/skills/tokensave/
+```
+
+```powershell
+# Windows PowerShell
+New-Item -ItemType Directory -Force ~\.claude\skills\tokensave
+Copy-Item -Recurse -Force SKILL.md,scripts,references ~\.claude\skills\tokensave\
 ```
 
 스킬은 self-contained: SKILL.md + scripts/ + references/ 모두 `~/.claude/skills/tokensave/` 아래. 이후 `git pull` 후 같은 `cp -r` 한 번이면 sync. SKILL.md frontmatter에 20+ 한국어/영어 트리거 키워드 박혀있음.

@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "refactor/**", "feat/**", "fix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }} · py${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # 외부 의존 0 — pip install 없이 통과해야 stdlib-only 가 증명된다.
+      - name: Unit tests (stdlib only, no pip install)
+        run: python -m unittest discover -s tests -p "test_*.py" -v
+
+      - name: Smoke test CLIs
+        run: |
+          python scripts/audit.py --help
+          python scripts/model_selector.py --task "PDF에서 표 추출하고 CSV로 정규화"
+          python scripts/estimate_cost.py --compare --input-tokens 30000 --output-tokens 5000
+          python scripts/hook_check.py self-test
+
+      - name: Self-audit dogfooding (must not crash)
+        run: python scripts/audit.py .
+
+  lint:
+    name: lint (ruff, advisory)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Ruff (non-blocking)
+        run: pipx run ruff check scripts tests || true
